@@ -71,10 +71,10 @@ packages:
     dependency: "direct main"
     description:
       name: yonc_flutter
-      sha256: "907fd0a4616c8af5e3c3ccfac53340e82e4488476a468fef88b83ba09246b29f"
+      sha256: "915ed3d4555d2c883c7e187e74c310e90c104fd60e2a491a8a53451594bde154"
       url: "https://ymm.jfrog.io/artifactory/api/pub/flutter-yonc-pub/"
     source: hosted
-    version: "0.6.2"
+    version: "0.7.0"
 sdks:
   dart: ">=3.13.2 <4.0.0"
   flutter: ">=3.44.0"

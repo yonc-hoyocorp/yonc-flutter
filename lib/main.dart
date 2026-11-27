@@ -245,30 +245,54 @@ class _ChatCardState extends State<ChatCard> {
   String _answer = '';
   String? _error;
 
+  /// True while a turn waits for its model: Turbo is leaving the engine, or the model is loading.
+  bool _loadingModel = false;
+  StreamSubscription<bool>? _loading;
+
   @override
   void dispose() {
     _reply?.cancel();
+    _loading?.cancel();
     _session?.close();
     _draft.dispose();
     super.dispose();
   }
 
-  /// Sends the draft in the open conversation, opening one on the first downloaded model when
-  /// none is open. Events flagged as thinking (models that reason) are dropped here; a real app
-  /// may show them folded away. One turn at a time per session.
+  /// The open conversation, or a new one: on the chat's model (`LocalChat.model`) when it is on
+  /// the phone, otherwise on the first downloaded model. Null when no model is downloaded.
+  Future<LocalChatSession?> _openSession() async {
+    final LocalChatSession? open = _session;
+    if (open != null) return open;
+    final ModelEntry? chatModel = widget.yonc.localChat.currentModel;
+    final ModelLocal? local = chatModel is ModelLocal
+        ? chatModel
+        : widget.yonc.models.current?.whereType<ModelLocal>().firstOrNull;
+    if (local == null) return null;
+    final LocalChatSession session = await widget.yonc.localChat.session(local);
+    _session = session;
+    // The first message loads the model, and with Turbo on it waits for Turbo to leave: that
+    // takes seconds, so the card says so instead of showing an empty reply.
+    _loading = session.loadingModel.listen((bool loading) {
+      if (mounted) setState(() => _loadingModel = loading);
+    });
+    return session;
+  }
+
+  /// Sends the draft in the open conversation, opening one when none is open. Events flagged as
+  /// thinking (models that reason) are dropped here; a real app may show them folded away. One
+  /// turn at a time per session.
   Future<void> _send() async {
     final String message = _draft.text.trim();
-    final ModelLocal? local = widget.yonc.models.current
-        ?.whereType<ModelLocal>()
-        .firstOrNull;
-    if (message.isEmpty || _reply != null || local == null) return;
-    final LocalChatSession session;
+    if (message.isEmpty || _reply != null) return;
+    final LocalChatSession? opened;
     try {
-      session = _session ??= await widget.yonc.localChat.session(local);
+      opened = await _openSession();
     } on YoncException catch (e) {
       widget.onError('${e.code.name}: ${e.message}');
       return;
     }
+    if (opened == null) return;
+    final LocalChatSession session = opened;
     setState(() {
       _question = message;
       _answer = '';
@@ -317,12 +341,15 @@ class _ChatCardState extends State<ChatCard> {
     await _turnEnded(session);
   }
 
-  /// Ends the conversation: a reply in flight stops, the history is discarded and, unless Turbo
-  /// is on, the model is unloaded. The next message opens a new conversation and loads the model
-  /// again. A real app calls `close()` when its chat screen closes.
+  /// Ends the conversation: a reply in flight stops, the history is discarded and the engine is
+  /// given back. With Turbo off the model is unloaded; with Turbo on it stays for a short while
+  /// and then Turbo returns. The next message opens a new conversation. A real app calls
+  /// `close()` when its chat screen closes.
   Future<void> _close() async {
     await _reply?.cancel();
     _reply = null;
+    await _loading?.cancel();
+    _loading = null;
     await _session?.close();
     _session = null;
     if (!mounted) return;
@@ -331,6 +358,7 @@ class _ChatCardState extends State<ChatCard> {
       _question = null;
       _answer = '';
       _error = null;
+      _loadingModel = false;
     });
   }
 
@@ -354,6 +382,16 @@ class _ChatCardState extends State<ChatCard> {
                 availabilityLabel(availability.data),
                 style: Theme.of(context).textTheme.bodySmall,
               ),
+              // The model the network means chat to run on. While it is not on the phone,
+              // download it in the Model card; until then a conversation opens on another
+              // downloaded model.
+              StreamBuilder<ModelEntry?>(
+                stream: widget.yonc.localChat.model,
+                builder: (context, model) => Text(
+                  chatModelLabel(model.data),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
               const SizedBox(height: 8),
               for (final ChatMessage m in _history)
                 _ChatLine(
@@ -362,7 +400,12 @@ class _ChatCardState extends State<ChatCard> {
                 ),
               if (_question case final String question) ...<Widget>[
                 _ChatLine(who: 'You', text: question),
-                _ChatLine(who: 'Model', text: _answer.isEmpty ? '…' : _answer),
+                _ChatLine(
+                  who: 'Model',
+                  text: _answer.isNotEmpty
+                      ? _answer
+                      : (_loadingModel ? 'Loading the model…' : '…'),
+                ),
               ],
               if (_error case final String error)
                 Text(
@@ -633,10 +676,20 @@ class _AccountCardState extends State<AccountCard> {
 String availabilityLabel(ChatAvailability? a) => switch (a) {
   ChatAvailability.ready =>
     'Runs on this phone with the downloaded model; nothing leaves the device. '
-        'Works only while Turbo is off.',
+        'A message pauses Turbo, and Turbo comes back after the chat is closed.',
   ChatAvailability.noModel => 'No model on the device yet.',
-  ChatAvailability.turboOn => 'Turbo is on: switch it off to chat.',
+  // Never reported as the availability: it is the reason a single message failed.
+  ChatAvailability.turboOn => 'Turbo took the engine: send again.',
   null => 'Waiting for the SDK…',
+};
+
+/// The chat's model (`LocalChat.model`) and where it is.
+String chatModelLabel(ModelEntry? m) => switch (m) {
+  null => 'Chat model: not named yet.',
+  ModelLocal(:final info) => 'Chat model: ${info.name} (on this phone).',
+  ModelDownloading(:final info) => 'Chat model: ${info.name} (downloading).',
+  ModelNotDownloaded(:final info) =>
+    'Chat model: ${info.name} (not downloaded).',
 };
 
 /// What the user does about each condition.
@@ -646,6 +699,7 @@ String conditionLabel(SafeCondition c) => switch (c) {
   SafeCondition.screenLocked => 'Lock the screen',
   SafeCondition.thermal => 'Let the phone cool down',
   SafeCondition.backgroundWork => 'Allow background running',
+  SafeCondition.onDeviceChat => 'Paused while you chat',
 };
 
 String statusLabel(TurboStatus s) => switch (s) {
